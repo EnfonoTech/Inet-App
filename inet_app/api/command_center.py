@@ -6304,10 +6304,10 @@ def _require_no_shortcut_close(names, action):
     # planning it again is exactly right — the guard exists to stop a SECOND
     # route to the same revenue, and the remainder is the same route finishing
     # the same line. Without this the outstanding quantity is unplannable.
-    remainder_clause = (
-        "AND IFNULL(pd.remaining_qty, 0) <= 0"
-        if frappe.db.has_column("PO Dispatch", "remaining_qty") else ""
-    )
+    # ...unless the IM has decided the remainder is Cancelled: then there is
+    # nothing to finish, and the guard applies as to any closed line.
+    _settled = _remainder_settled_sql("pd")
+    remainder_clause = f"AND {_settled}" if _settled else ""
     rows = frappe.db.sql(
         f"""
         SELECT IFNULL(NULLIF(pd.poid, ''), pd.name) AS label,
@@ -6795,6 +6795,49 @@ _EXEC_STATUSES_ROLLOUT_IN_PROGRESS_LIKE = frozenset(
         "Travel",
     )
 )
+
+
+def _close_executions_of_cancelled_plans(plan_names):
+    """Cancel the open executions of plans that have just been cancelled.
+
+    Cancelled is terminal for a plan, but cancelling one left its executions
+    as they were — 171 still read "In Progress" on cancelled plans on the
+    production copy. Every list already hides them, so nothing was miscounted;
+    they were simply never closed. A Completed execution is the record of work
+    that was done and is kept, and one carrying a Work Done is never touched.
+
+    db.set_value on purpose: the Daily Execution save hook syncs the plan's
+    status from its execution, and must not write onto a cancelled plan.
+    """
+    names = [n for n in (plan_names or []) if n]
+    if not names:
+        return []
+    ph = ", ".join(["%s"] * len(names))
+    rows = frappe.db.sql_list(
+        f"""
+        SELECT de.name FROM `tabDaily Execution` de
+        WHERE de.rollout_plan IN ({ph})
+          AND IFNULL(de.execution_status, '') NOT IN ('Completed', 'Cancelled')
+          AND NOT EXISTS (SELECT 1 FROM `tabWork Done` wd WHERE wd.execution = de.name)
+        """,
+        tuple(names),
+    ) or []
+    for de in rows:
+        frappe.db.set_value("Daily Execution", de, "execution_status", "Cancelled",
+                            update_modified=True)
+    return rows
+
+
+def _remainder_settled_sql(pd_alias="pd"):
+    """The line has nothing left to work: no remaining quantity, or the IM has
+    decided the remainder is Cancelled. remaining_qty keeps its value after
+    that decision, so testing it alone kept a cancelled remainder plannable."""
+    if not frappe.db.has_column("PO Dispatch", "remaining_qty"):
+        return ""
+    if not frappe.db.has_column("PO Dispatch", "remaining_qty_action"):
+        return f"IFNULL({pd_alias}.remaining_qty, 0) <= 0"
+    return (f"(IFNULL({pd_alias}.remaining_qty, 0) <= 0"
+            f" OR IFNULL({pd_alias}.remaining_qty_action, '') = 'Cancelled')")
 
 
 def _log_plan_status(rollout_plan, old_value, new_value, *, remark=None):
@@ -9186,8 +9229,10 @@ def _settled_guard_sql(alias="rp", pd_alias="pd"):
       * this plan predates the last closure, so the ledger already counted it.
     """
     tests = []
-    if frappe.db.has_column("PO Dispatch", "remaining_qty"):
-        tests.append(f"IFNULL({pd_alias}.remaining_qty, 0) <= 0")
+    # Nothing outstanding — or the outstanding part was decided Cancelled.
+    _settled = _remainder_settled_sql(pd_alias)
+    if _settled:
+        tests.append(_settled)
     if frappe.db.exists("DocType", "Work Done Closure"):
         tests.append(
             f"{alias}.creation <= (SELECT MAX(c0.closed_on)"
@@ -12088,6 +12133,11 @@ def _remainder_close(dispatch_name, *, route, qty=None, milestone=None, remark=N
             }
     if outstanding <= 0:
         return False, {"error": f"{poid}: nothing outstanding on this line."}
+    if (pd.get("remaining_qty_action") or "").strip() == "Cancelled":
+        return False, {"error": (
+            f"{poid}: the remaining {outstanding:g} was marked Cancelled. Change "
+            f"that decision first if it is to be worked after all."
+        )}
 
     existing_source = (wd.get("source") or "").strip()
     if existing_source and existing_source != route:
@@ -14141,6 +14191,7 @@ def get_po_vs_invoice_trend(from_date=None, to_date=None, months=0, etag=None):
     Unguarded like ``get_command_dashboard``: PM/admin users are the audience
     and most of them lack the INET PIC role that ``get_pic_dashboard`` demands.
     """
+    _require_admin_portal()
     from inet_app.api.pic import _monthly_invoicing_rows
 
     months = cint(months)
@@ -14600,6 +14651,7 @@ def get_commercial_dashboard(etag=None):
     scope the flows only and leave the stocks alone — which is exactly what
     ``get_command_dashboard`` does with ``total_open_po_line_value``.
     """
+    _require_admin_portal()
     from inet_app.api.pic import pic_dashboard_payload
 
     current_etag = _dashboard_etag("commercial")
@@ -14806,6 +14858,7 @@ def get_executive_extras(from_date=None, to_date=None):
       * po_received — PO line value published in the range, on the order-to-
         cash chart's own date rule.
     """
+    _require_admin_portal()
     from inet_app.api.pic import pic_dashboard_payload
     from inet_app.api.subcon_po import subcon_payout_events_sql
 
@@ -15072,6 +15125,12 @@ def _all_team_names_by_type(team_type):
     return [r.name for r in rows if r.name]
 
 
+# Every plan status that is real work — the Re-Visits tile and its
+# drill-through (CommandDashboard.jsx) leave cancelled plans out.
+_REVISIT_LIVE_STATUSES = ("Planned", "In Execution", "Completed", "Overdue",
+                          "Not Attended", "Extended", "Planning with Issue")
+
+
 @frappe.whitelist()
 def get_command_dashboard(from_date=None, to_date=None, etag=None):
     """
@@ -15086,6 +15145,7 @@ def get_command_dashboard(from_date=None, to_date=None, etag=None):
     underlying tables has changed since, returns a small ``{"unchanged":
     True, "etag": ...}`` payload so polling clients save a full re-render.
     """
+    _require_admin_portal()
     current_etag = _dashboard_etag("cmd", from_date, to_date)
     if etag and etag == current_etag:
         return {"unchanged": True, "etag": current_etag, "last_updated": _iso_now()}
@@ -15309,15 +15369,21 @@ def get_command_dashboard(from_date=None, to_date=None, etag=None):
         as_dict=True,
     )[0].total or 0
 
-    revisits = frappe.db.sql(
-        """
-        SELECT COUNT(*) AS cnt FROM `tabRollout Plan`
-        WHERE visit_type = 'Re-Visit'
-        AND plan_date BETWEEN %s AND %s
-        """,
-        (first_day, last_day),
-        as_dict=True,
-    )[0].cnt or 0
+    # Re-Visits: the Execution Monitor's own list for the same filters the
+    # tile opens with (every closure state, every visit, live statuses), as
+    # the pipeline tiles above do. It counted every Re-Visit plan with a raw
+    # COUNT, cancelled ones included (13 of 147 in October on the production
+    # copy), against a drill-through that listed 53. A Re-Visit still parked
+    # on an open issue is on Issues & Risks, not here.
+    revisits = len({
+        r.get("name") for r in (list_execution_monitor_rows(
+            filters={
+                "visit_type": ["Re-Visit"],
+                "status": list(_REVISIT_LIVE_STATUSES),
+                "closure": "all", "visits": "all",
+                "from_date": str(first_day), "to_date": str(last_day),
+            }, limit=0) or [])
+    })
 
     open_dummy_pos = 0
     if frappe.db.has_column("PO Dispatch", "is_dummy_po"):
@@ -22207,9 +22273,6 @@ def get_im_dashboard(im=None, from_date=None, to_date=None, etag=None):
 
     ph = ", ".join(["%s"] * len(im_identifiers))
     ids = tuple(im_identifiers)
-    scope = f"(IFNULL(pd.im, '') IN ({ph}) OR IFNULL(rp.im, '') IN ({ph}))"
-    rng = (first_day, last_day)
-    team_names = {r.name: r for r in frappe.get_all("INET Team", fields=["name", "team_id", "team_name"])}
 
     # ── Plans: read off the IM's own Rollout Execution list ───────────────
     # The same endpoint, filters and exclusions as the page the tile opens
@@ -27795,6 +27858,15 @@ def get_po_archive_import_status(log_name):
 # ---------------------------------------------------------------------------
 
 
+def _require_admin_portal():
+    """The company dashboards' figures (revenue, cost, profit, invoicing) are
+    for the admin portal only — the accounts holding a PM-level role, which is
+    exactly who get_portal_roles lands on that portal. They had no check, so
+    any logged-in user, a field team account included, could call them."""
+    if not (set(frappe.get_roles(frappe.session.user)) & PM_LEVEL_ROLES):
+        frappe.throw("Not permitted", frappe.PermissionError)
+
+
 def _is_pm_role():
     """PM-level approver: Administrator / System Manager / INET Admin.
     INET IM alone is not enough — IMs cannot approve their own transfers."""
@@ -29871,6 +29943,7 @@ def _cancel_dispatch_now(dispatch_name, *, reason=None, responded_by=None, remar
         frappe.db.set_value("Rollout Plan", plan, "plan_status", "Cancelled",
                             update_modified=True)
         _log_plan_status(plan, prev, "Cancelled", remark="POID cancelled")
+    _close_executions_of_cancelled_plans(orphan_plans)
     return orphan_plans
 
 
@@ -30831,6 +30904,12 @@ def request_cancel_plan(rollout_plan, reason=None):
     )
     if not plan:
         frappe.throw("Rollout Plan not found.")
+    # The plan must be the caller's own. `caller` was resolved and then never
+    # used, so any IM could raise a cancel request on another IM's plan.
+    _, _caller_ids, _m = resolve_im_for_session()
+    _owners = {plan.im, frappe.db.get_value("PO Dispatch", plan.po_dispatch, "im")} - {None, ""}
+    if _owners and not (_owners & (set(_caller_ids or []) | {caller})):
+        frappe.throw("This plan belongs to another IM.", frappe.PermissionError)
 
     if plan.plan_status not in _CANCELLABLE_PLAN_STATUSES:
         frappe.throw(
@@ -31015,6 +31094,7 @@ def pm_decide_cancel_plan(rollout_plan, action, remark=None):
         "cancel_responded_at": now,
         "cancel_pm_remark": (remark or "").strip()[:8000] if remark else None,
     }, update_modified=True)
+    _close_executions_of_cancelled_plans([rollout_plan])
 
     if po_dispatch_name and frappe.db.exists("PO Dispatch", po_dispatch_name):
         cur_status = frappe.db.get_value("PO Dispatch", po_dispatch_name, "dispatch_status")

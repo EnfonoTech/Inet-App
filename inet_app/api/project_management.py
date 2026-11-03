@@ -868,7 +868,10 @@ def import_po_intake(rows):
         )
 
     created = []
-    for _, payload in grouped.items():
+    # Not `for _, payload`: binding `_` here makes it a local name for the
+    # whole function, so the `_()` translation call above raised
+    # UnboundLocalError instead of "No rows provided for import.".
+    for payload in grouped.values():
         payload["transaction_date"] = payload.get("transaction_date") or frappe.utils.nowdate()
         payload["schedule_date"] = payload.get("schedule_date") or payload["transaction_date"]
         result = create_po_intake(payload)

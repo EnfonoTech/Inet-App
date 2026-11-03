@@ -130,6 +130,7 @@ Target  = INET team cost × 1.25 (confirmed 2 Nov 2026) + each subcontract's mon
 | Work done | every Work Done in range, closed in PIC included: `list_work_done_rows({tab:"all", include_finished:1})` | Work Done with finished shown |
 | Done, closed in PIC | its delivered quantity's milestones are terminal (Command's Closed) | — |
 | Done, not closed | Work done − closed | — |
+| Re-Visits (Command) | Re-Visit plans dated in range, not Cancelled — the Execution Monitor's own list with closure and visits "all" | Execution Monitor |
 
 A line delivered short is **closed for what was delivered**; the remaining
 quantity is future work or cancelled. The Work Done page still lists such a

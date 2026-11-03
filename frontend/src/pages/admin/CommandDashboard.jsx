@@ -371,12 +371,16 @@ export default function CommandDashboard() {
             <Stat label="Closed" value={sar(operational.closed_amount ?? 0)}
               sub={`${operational.closed_activities ?? 0} closed`} color="text-green"
               hint="Lines whose billing is finished — every milestone closed." />
-            {/* Empty planStatusFilter = all statuses, matching how the tile
-                counts (it does not restrict plan_status). */}
+            {/* Same filters the tile counts with (_REVISIT_LIVE_STATUSES,
+                every closure state and visit), so the list shows its number;
+                cancelled re-visits are left out. */}
             <Stat label="Re-Visits" value={fv(operational.revisits ?? 0)}
               color={(operational.revisits ?? 0) > 0 ? "text-amber" : ""}
               sub={(operational.revisits ?? 0) > 0 ? "Needs follow-up" : "None this period"}
-              onClick={() => navigate("/execution", { state: { execFilters: { visitFilter: ["Re-Visit"], planStatusFilter: [], fromDate: range.from, toDate: range.to } } })} />
+              onClick={() => navigate("/execution", { state: { execFilters: {
+                visitFilter: ["Re-Visit"], closure: "all", visits: "all",
+                planStatusFilter: ["Planned", "In Execution", "Completed", "Overdue", "Not Attended", "Extended", "Planning with Issue"],
+                fromDate: range.from, toDate: range.to } } })} />
             <Stat label="Dummy POs" value={fv(operational.open_dummy_pos ?? 0)}
               color={(operational.open_dummy_pos ?? 0) > 0 ? "text-amber" : ""}
               sub={(operational.open_dummy_pos ?? 0) > 0 ? "Pending IM mapping" : "All mapped"}

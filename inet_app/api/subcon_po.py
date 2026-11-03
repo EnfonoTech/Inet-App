@@ -1157,8 +1157,6 @@ def list_subcon_po_rows(stage=None, portal_filters=None, limit=500, _options=Non
         "remark": "CONCAT_WS(' ', IFNULL(pd.sub_po_remark_ms1,''), IFNULL(pd.sub_po_remark_ms2,''))",
         "sub_po_date_ms1": "CAST(pd.sub_po_date_ms1 AS CHAR)",
         "sub_po_date_ms2": "CAST(pd.sub_po_date_ms2 AS CHAR)",
-        "vat_ms1": f"CAST({_vat_sql(1)} AS CHAR)",
-        "vat_ms2": f"CAST({_vat_sql(2)} AS CHAR)",
         "expected_payout_ms1": f"CAST({_expected_payout_sql(1)} AS CHAR)",
         "expected_payout_ms2": f"CAST({_expected_payout_sql(2)} AS CHAR)",
     }
