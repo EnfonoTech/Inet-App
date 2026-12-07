@@ -37,6 +37,9 @@ import { PoStatusBadge, PicStatusBadge, PicMs2Badge, SubcontractorCell,
    must never read "29.00". */
 const money = new Intl.NumberFormat("en", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 const qtyFmt = new Intl.NumberFormat("en", { maximumFractionDigits: 4 });
+// Rows per Update Submission request. 50 rows with two shared files measured
+// ~10 s on the production copy, well inside the server's 120 s limit.
+const BULK_SUBMIT_BATCH = 50;
 
 
 function badgeTone(value) {
@@ -415,6 +418,7 @@ export default function IMWorkDone() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkErr, setBulkErr] = useState(null);
   const [bulkResult, setBulkResult] = useState(null);
+  const [bulkProgress, setBulkProgress] = useState(null); // { done, total } while batches run
   const [detailRow, setDetailRow] = useState(null);
   // Team rating, opened from the Team Rating column. Kept readable here
   // because a confirmed execution has already left the Rollout Work Done page.
@@ -909,18 +913,45 @@ export default function IMWorkDone() {
         const urls = await uploadAll(bulkDoc2Files);
         if (urls.length) fileUrls.im_doc2 = urls;
       }
-      const res = await pmApi.bulkSubmitWorkDone({
-        work_done_names: [...selectedRows],
-        submission_status: bulkStatus,
-        note: bulkImNote || undefined,
-        file_urls: Object.keys(fileUrls).length ? fileUrls : undefined,
-      });
-      setBulkResult(res);
+      // Sent in batches, one after another. Each row attaches every shared
+      // file, logs a status event and notifies every PIC user, so ~300 rows in
+      // one request ran past the server's 120 s limit and came back as "The
+      // server is not responding" (production, Dec 2026). A batch is its own
+      // request and its own commit, so a failure costs one batch, not all.
+      const names = [...selectedRows];
+      const poidOf = new Map(bulkSelectedList.map((r) => [r.name, r.poid || r.name]));
+      let updated = 0;
+      const errors = [];
+      setBulkProgress({ done: 0, total: names.length });
+      for (let i = 0; i < names.length; i += BULK_SUBMIT_BATCH) {
+        const batch = names.slice(i, i + BULK_SUBMIT_BATCH);
+        try {
+          const res = await pmApi.bulkSubmitWorkDone({
+            work_done_names: batch,
+            submission_status: bulkStatus,
+            note: bulkImNote || undefined,
+            file_urls: Object.keys(fileUrls).length ? fileUrls : undefined,
+          });
+          updated += Number(res?.updated) || 0;
+          for (const e of res?.errors || []) {
+            errors.push({ name: poidOf.get(e.name) || e.name, error: e.error });
+          }
+        } catch (err) {
+          // The request failed, but the server may still have finished it, so
+          // these rows are reported for checking rather than retried here — a
+          // blind retry would attach the files to them twice.
+          const why = `${err.message || "Request failed"} — check this row before retrying; it may already be saved`;
+          for (const n of batch) errors.push({ name: poidOf.get(n) || n, error: why });
+        }
+        setBulkProgress({ done: Math.min(i + batch.length, names.length), total: names.length });
+      }
+      setBulkResult({ updated, errors });
       loadData();
     } catch (err) {
       setBulkErr(err.message || "Bulk submit failed");
     } finally {
       setBulkBusy(false);
+      setBulkProgress(null);
     }
   }
 
@@ -1871,7 +1902,9 @@ export default function IMWorkDone() {
                 <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                   <button type="button" className="btn-secondary" disabled={bulkBusy} onClick={() => setBulkModalOpen(false)}>Cancel</button>
                   <button type="button" className="btn-primary" disabled={bulkBusy} onClick={submitBulk}>
-                    {bulkBusy ? "Submitting…" : `Submit All (${selectedRows.size})`}
+                    {bulkBusy
+                      ? (bulkProgress ? `Submitting… ${bulkProgress.done} / ${bulkProgress.total}` : "Uploading files…")
+                      : `Submit All (${selectedRows.size})`}
                   </button>
                 </div>
               </>
