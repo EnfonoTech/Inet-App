@@ -1618,6 +1618,34 @@ def _require_rejection_reason(new_status, old_status, remark, milestone, label=N
         )
     return _rejection_remark_field(milestone)
 
+
+_PIC_PAID_STATUS = "Commercial Invoice Closed"
+
+
+def _payment_received_on_close(new_status, old_status, received, label=None, milestone="MS1"):
+    """Closing a milestone by hand records the day it was paid.
+
+    Commercial Invoice Closed means the customer has paid. A Payment Entry
+    stamps ``ms{n}_payment_received_date`` itself; PIC setting the status by
+    hand did not, so 14,656 of 15,186 closed milestones on the production copy
+    say "paid" with no date (client decision 3 Nov 2026: the date is required).
+    Only a transition INTO Closed is checked. Returns what the field should
+    hold: the given date, or None when leaving Closed (no longer paid).
+    """
+    new_status = (new_status or "").strip()
+    old_status = (old_status or "").strip()
+    who = (str(label) + ": ") if label else ""
+    if new_status == _PIC_PAID_STATUS and old_status != _PIC_PAID_STATUS:
+        if not received:
+            frappe.throw(who + "enter the payment received date to set "
+                         + milestone + " to " + _PIC_PAID_STATUS + ".")
+        if getdate(received) > getdate(nowdate()):
+            frappe.throw(who + "the payment received date cannot be in the future.")
+        return received
+    if old_status == _PIC_PAID_STATUS and new_status != _PIC_PAID_STATUS:
+        return None
+    return received
+
 # dispatch_status values this module auto-manages once a line reaches
 # Completed and enters the PIC/invoicing flow — see
 # _compute_dispatch_status_from_pic. Anything outside this set (Pending,
@@ -1866,6 +1894,9 @@ def update_pic_row(po_dispatch, fields):
         )
         _refuse_unsubmit_confirmed(po_dispatch, _new_ms, _ms,
                                    poid=(doc.poid or po_dispatch))
+        _recv = f"ms{_ms[-1]}_payment_received_date"
+        doc.set(_recv, _payment_received_on_close(
+            _new_ms, _old_ms, doc.get(_recv), label=(doc.poid or po_dispatch), milestone=_ms))
     # Only recompute when this call actually touches a milestone status —
     # eff_ms1/eff_ms2 fall back to the stored value for whichever one this
     # call didn't touch, so a single-milestone update still sees the OTHER
@@ -2098,8 +2129,13 @@ def _write_pic_activity_log(action, milestone, field_changed, new_value, updated
 
 
 @frappe.whitelist()
-def bulk_update_pic_status(po_dispatches, pic_status, milestone="MS1", remark=None, applied_date=None):
-    """Set ``pic_status`` (MS1) or ``pic_status_ms2`` (MS2) on N rows at once."""
+def bulk_update_pic_status(po_dispatches, pic_status, milestone="MS1", remark=None, applied_date=None,
+                           payment_received_date=None):
+    """Set ``pic_status`` (MS1) or ``pic_status_ms2`` (MS2) on N rows at once.
+
+    ``payment_received_date`` is required when setting Commercial Invoice
+    Closed, and written on the rows that move into it.
+    """
     _pic_role_or_throw()
     if isinstance(po_dispatches, str):
         try:
@@ -2121,6 +2157,11 @@ def bulk_update_pic_status(po_dispatches, pic_status, milestone="MS1", remark=No
         remark_field = "pic_detail_remark"
         applied_date_field = "ms1_applied_date"
     applied_date = str(applied_date).strip() if applied_date else None
+    received_field = "ms2_payment_received_date" if milestone == "MS2" else "ms1_payment_received_date"
+    payment_received_date = str(payment_received_date).strip() if payment_received_date else None
+    if (pic_status or "").strip() == _PIC_PAID_STATUS:
+        # Checked once for the whole call, as the rejection reason is.
+        _payment_received_on_close(pic_status, "", payment_received_date, milestone=milestone)
 
     # A rejection must carry its reason. One remark covers the whole bulk
     # call, so this is checked once rather than per row — and it is routed to
@@ -2191,6 +2232,11 @@ def bulk_update_pic_status(po_dispatches, pic_status, milestone="MS1", remark=No
                 payload[remark_field] = str(remark)[:8000]
             if applied_date:
                 payload[applied_date_field] = applied_date
+            if (old_status or "").strip() != (pic_status or "").strip():
+                received = _payment_received_on_close(pic_status, old_status, payment_received_date,
+                                                      milestone=milestone)
+                if received or (old_status or "").strip() == _PIC_PAID_STATUS:
+                    payload[received_field] = received
             # Manually bulk-flipping into Submitted/Closed here — as opposed
             # to the normal Sales-Invoice-submit flow, which sets pic_status
             # and ms1_invoiced together — would otherwise leave the invoiced

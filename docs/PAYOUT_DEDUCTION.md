@@ -276,3 +276,39 @@ Lines `SYS-2026-14098` (70/30, 80%) and `SYS-2026-14133` (70/30, 90%):
    eligible lines.
 9. All eight endpoints whitelisted; exercised over HTTP with a real session.
 10. `schema_check` — no new findings.
+
+## Deducting on a line that is already ordered (hand-run, Nov 2026)
+
+The screen refuses a deduction once the milestone is on a supplier PO (the
+rule above). The client still asks for it on POs raised before deductions
+existed. Done three times in Nov 2026 (PO-00090, PO-00092, PO-00199), always
+the same way:
+
+1. **Write the deduction row first**, by hand (System Console):
+   `PO Payout Deduction`, `deduct_from = "Payout"`, `settlement = "Retained"`,
+   `milestone = "MS1"`. "Deduct SAR 100 from PAYOUT" means 100 off the payout
+   itself, not off the line value — check against the PO total the client
+   quotes (13,379.29 − 6 × 100 = 12,779.29).
+2. **Re-rate the PO row** so the PO, its stamped amount and the payout agree.
+   Keep `price_list_rate` (the agreed rate), set the discount to the
+   deduction per unit, `rate = price_list_rate − deduction / qty`.
+   - PO submitted, **no submitted bill** → ERPNext Update Items
+     (`update_child_qty_rate`) in place; `on_purchase_order_update_after_submit`
+     re-stamps `sub_po_amount_ms{n}`. A draft PO: edit the rows and save.
+   - **Submitted bill** on the PO → a bill cannot be re-rated. Use the
+     existing `subcon_fixes` sequence (each with `dry_run=1` first):
+     `backup_bill_attachments` → `redo_imdad_bills_at_40(orders, poids,
+     payout_pct)` (cancel + delete bill, re-rate only those POIDs, re-bill,
+     submit; keeps posting date and supplier bill no.) →
+     `restore_imdad_invoice_names(old_names)` (renames the new bill back to the
+     old number, resets the PI naming counter, re-attaches the PDF from the
+     backup). `_target_rate` reads the deduction rows, so step 1 must come first.
+   - A **paid** or part-paid bill: stop — Accounts raises a debit note instead.
+3. **Check** with a read-only console script: PO total, the rows' rate and
+   discount, the bill (same name, total, posting date, bill no., attachment),
+   one deduction per line, `sub_po_amount_ms1`, naming counter.
+
+Also seen: "split a total" in Add Deduction divides only over lines that can
+take it (a Retained deduction skips INET-crew lines, which have no payout), and
+PIC once saved the same split twice (3 Nov) — when a client asks to "revert",
+look for duplicate rows before removing everything.

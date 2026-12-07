@@ -18,6 +18,7 @@ import { handleSearchPaste } from "../../utils/searchPaste";
 import { copySelectedPoids } from "../../utils/selectedPoids";
 import { PoStatusBadge, PicStatusBadge, PicMs2Badge, IMStatusBadge, SubcontractorCell, SubcontractorSplitTable, isPicRejection, picRejectionReasonError, picRejectionReasonKey } from "./picShared";
 import { useProgressiveRows } from "../../hooks/useProgressiveRows";
+import { isoLocal } from "../../utils/weeks";
 import { DeductionsPanel } from "./PayoutDeduction";
 import { money, qty, count as fmt } from "../../utils/numberFormat";
 
@@ -38,6 +39,10 @@ const PIC_STATUSES = [
   "PO Need to Cancel",
   "PO Line Canceled",
 ];
+
+// Closed = paid. Moving a milestone into it needs the payment received date
+// (the server refuses it otherwise); the form pre-fills today.
+const PIC_PAID_STATUS = "Commercial Invoice Closed";
 
 // Resulting-status choices for the Reject modal — anything except the two
 // invoiced statuses (a reject can't manufacture an invoiced state).
@@ -273,6 +278,7 @@ export default function PICTracker() {
   const [bulkStatus, setBulkStatus] = useState("Under Process to Apply");
   const [bulkRemark, setBulkRemark] = useState("");
   const [bulkAppliedDate, setBulkAppliedDate] = useState("");
+  const [bulkReceivedDate, setBulkReceivedDate] = useState(() => isoLocal(new Date()));
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkErr, setBulkErr] = useState(null);
 
@@ -557,7 +563,7 @@ export default function PICTracker() {
     if (!editFor) return;
 
     // Pre-validate before the round-trip
-    const today = new Date().toISOString().split("T")[0];
+    const today = isoLocal(new Date());
     const futureDateFields = [
       ["ms1_applied_date", "MS1 Applied Date"],
       ["ms2_applied_date", "MS2 Applied Date"],
@@ -581,6 +587,12 @@ export default function PICTracker() {
       const reasonErr = picRejectionReasonError(
         editFields[statusKey], editFields[picRejectionReasonKey(ms)]);
       if (reasonErr) { setEditErr(`${ms}: ${reasonErr}`); return; }
+      const receivedKey = ms === "MS2" ? "ms2_payment_received_date" : "ms1_payment_received_date";
+      if (editFields[statusKey] === PIC_PAID_STATUS && editFor[statusKey] !== PIC_PAID_STATUS
+          && !editFields[receivedKey]) {
+        setEditErr(`${ms}: Payment Received Date is required to set ${PIC_PAID_STATUS}.`);
+        return;
+      }
     }
 
     setEditBusy(true);
@@ -655,10 +667,14 @@ export default function PICTracker() {
     if (!selected.size) return;
     const reasonErr = picRejectionReasonError(bulkStatus, bulkRemark);
     if (reasonErr) { setBulkErr(reasonErr); return; }
+    const closing = bulkStatus === PIC_PAID_STATUS;
+    if (closing && !bulkReceivedDate) { setBulkErr("Payment Received Date is required to close."); return; }
+    if (closing && bulkReceivedDate > isoLocal(new Date())) { setBulkErr("Payment Received Date cannot be in the future."); return; }
     setBulkBusy(true);
     setBulkErr(null);
     try {
-      const res = await pmApi.bulkUpdatePicStatus(Array.from(selected), bulkStatus, bulkMilestone, bulkRemark, bulkAppliedDate);
+      const res = await pmApi.bulkUpdatePicStatus(Array.from(selected), bulkStatus, bulkMilestone, bulkRemark, bulkAppliedDate,
+        closing ? bulkReceivedDate : "");
       const ok = res?.summary?.updated_count ?? 0;
       const errN = res?.summary?.error_count ?? 0;
       if (errN === 0) {
@@ -784,7 +800,7 @@ export default function PICTracker() {
             type="button"
             className="btn-primary"
             disabled={selected.size === 0}
-            onClick={() => { setBulkErr(null); setBulkAppliedDate(""); setShowBulk(true); }}
+            onClick={() => { setBulkErr(null); setBulkAppliedDate(""); setBulkReceivedDate(isoLocal(new Date())); setShowBulk(true); }}
           >
             Bulk Set Status ({selected.size})
           </button>
@@ -1160,6 +1176,13 @@ export default function PICTracker() {
               <input type="date" value={bulkAppliedDate} onChange={(e) => setBulkAppliedDate(e.target.value)} disabled={bulkBusy}
                 style={{ width: "100%", boxSizing: "border-box", padding: "6px 8px", fontSize: "0.85rem", border: "1px solid #e2e8f0", borderRadius: 6 }} />
             </div>
+            {bulkStatus === PIC_PAID_STATUS && (
+              <div className="form-group" style={{ marginBottom: 10 }}>
+                <label>Payment Received Date (required)</label>
+                <input type="date" value={bulkReceivedDate} max={isoLocal(new Date())} onChange={(e) => setBulkReceivedDate(e.target.value)} disabled={bulkBusy}
+                  style={{ width: "100%", boxSizing: "border-box", padding: "6px 8px", fontSize: "0.85rem", border: `1px solid ${bulkReceivedDate ? "#e2e8f0" : "#fca5a5"}`, borderRadius: 6 }} />
+              </div>
+            )}
             <div className="form-group" style={{ marginBottom: 10 }}>
               <label>Note (optional)</label>
               <textarea rows={2} value={bulkRemark} onChange={(e) => setBulkRemark(e.target.value)} disabled={bulkBusy}
@@ -1763,7 +1786,11 @@ function MilestonePanel({
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
         <Field label="PIC Status">
-          <select value={fields[statusKey] || ""} onChange={(e) => set(statusKey, e.target.value)} disabled={busy} style={fieldInputStyle}>
+          <select value={fields[statusKey] || ""} disabled={busy} style={fieldInputStyle}
+            onChange={(e) => {
+              set(statusKey, e.target.value);
+              if (e.target.value === PIC_PAID_STATUS && !fields[receivedKey]) set(receivedKey, isoLocal(new Date()));
+            }}>
             <option value="">—</option>
             {PIC_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
           </select>
@@ -1804,8 +1831,10 @@ function MilestonePanel({
         <Field label="IBUY / INV Date">
           <input type="date" value={fields[ibuyDateKey] || ""} onChange={(e) => set(ibuyDateKey, e.target.value)} disabled={busy} style={fieldInputStyle} />
         </Field>
-        <Field label="Payment Received Date">
-          <input type="date" value={fields[receivedKey] || ""} onChange={(e) => set(receivedKey, e.target.value)} disabled={busy} style={fieldInputStyle} />
+        <Field label={fields[statusKey] === PIC_PAID_STATUS ? "Payment Received Date (required)" : "Payment Received Date"}>
+          <input type="date" value={fields[receivedKey] || ""} max={isoLocal(new Date())} onChange={(e) => set(receivedKey, e.target.value)} disabled={busy}
+            style={fields[statusKey] === PIC_PAID_STATUS && !fields[receivedKey]
+              ? { ...fieldInputStyle, borderColor: "#fca5a5", background: "#fef2f2" } : fieldInputStyle} />
         </Field>
       </div>
     </Card>
